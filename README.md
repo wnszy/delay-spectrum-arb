@@ -10,15 +10,11 @@ Under short-sale constraints, limited attention, and slow institutional rebalanc
 
 ## 2. Model
 
-- Factor EMA basis: $Z_{m,t} = \sum_{j\ge0}(1-q_m)q_m^j F_{t-j}$
-- Predictive signal:
-  $$s_{i,t} = \mathbb{E}{r_{i,t+1}\mid\mathcal{F}_t} = \sum_{m=1}^M \tilde c_{i,m} Z_{m,t}$$
-  where $\tilde c_{i,m} = q_m c_{i,m}$, $c_{i,m}=\beta_i\Theta_{i,m}$.
-- Average delay $\tau_i = \frac{\sum_m c_{i,m}\bar\tau_m}{\sum_m c_{i,m}}$.
-- Dollar-neutral portfolio:
-  $$w_{i,t} = \frac{\tilde s_{i,t}}{\sum_j |\tilde s_{j,t}|}$$
-- Theoretical P&L identity under cross-sectional symmetry:
-  $$\mathbb{E}{\pi_{t+1}\mid\mathcal{F}_t} \approx \sqrt{\frac{\pi}{2}}\,\sigma_{s,t} \approx 1.2533\,\sigma_{s,t}.$$
+- Factor EMA basis: \(Z_{m,t} = \sum_{j\ge0}(1-q_m)q_m^j F_{t-j}\)
+- Predictive signal: \(s_{i,t} = \mathbb{E}[r_{i,t+1}\mid\mathcal{F}_t] = \sum_{m=1}^M \tilde c_{i,m} Z_{m,t}\), where \(\tilde c_{i,m} = q_m c_{i,m}\), \(c_{i,m}=\beta_i\Theta_{i,m}\).
+- Average delay: \(\tau_i = \frac{\sum_m c_{i,m}\bar\tau_m}{\sum_m c_{i,m}}\)
+- Dollar-neutral portfolio: \(w_{i,t} = \frac{\tilde s_{i,t}}{\sum_j |\tilde s_{j,t}|}\)
+- Theoretical P&L identity under cross-sectional symmetry: \(\mathbb{E}[\pi_{t+1}\mid\mathcal{F}_t] \approx \sqrt{\frac{\pi}{2}}\,\sigma_{s,t} \approx 1.2533\,\sigma_{s,t}\).
 
 ## 3. Estimation Pipeline
 
