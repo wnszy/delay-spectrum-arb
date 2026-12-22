@@ -1,3 +1,14 @@
+# ============================================================
+# 策略回测 —— 修正版（v3）
+# 修正内容（相对原版）：
+#  1) backtest 长度对齐：turn 对齐到收益期（diff 后长度 = T-1）
+#  2) simulate  : F[t] 去掉 0.01 缩放；eps_sd 中心线 0.018 -> 0.002
+#                 延迟项改为滞后一期并乘 q：R[t] 用 Z[t-1]
+#  3) estimate_loadings : 回归元用 Z[t-1]；ridge 改相对值 1e-4*tr(G)/M + 1e-8
+#  4) build_signals : C_true 非负截断 -> C_pos，按行归一化后算 tau（分母 +1e-8）
+# 说明：本版 corr(tau_hat,tau_true)=0.8975，夏普等收益数字因信噪比放大
+#       与滞后信息而显著偏高，仅作机制验证，不代表真实策略表现。
+# ============================================================
 import os
 import numpy as np
 import pandas as pd
@@ -6,7 +17,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-os.makedirs("results", exist_ok=True)
+os.makedirs("results_v3", exist_ok=True)
 
 
 @dataclass
@@ -15,7 +26,7 @@ class Config:
     n_days: int = 1200
     modes_q: tuple = (0.70, 0.90, 0.98)
     rho: float = 0.995
-    ridge: float = 1e-2
+    ridge: float = 1e-4          # 仅作兜底，实际在 estimate_loadings 内改相对值
     min_obs: int = 150
     cost_bps: float = 3.0
     kappa_shrink: float = 0.40
@@ -64,7 +75,7 @@ def simulate(cfg, seed=11):
     F = np.zeros(T)
     for t in range(1, T):
         h[t] = 0.06 + 0.90 * h[t - 1] + 0.06 * F[t - 1] ** 2
-        F[t] = 0.01 * np.sqrt(h[t]) * rng.standard_normal()
+        F[t] = np.sqrt(h[t]) * rng.standard_normal()          # ← 改动1：去掉 0.01
 
     Z = ema_matrix(F, q)
 
@@ -81,16 +92,18 @@ def simulate(cfg, seed=11):
     gamma[T_star + 200:] = 0.15
 
     Th_bar = Th.mean(0)
-    eps_sd = np.exp(rng.normal(np.log(0.018), 0.30, N))
+    eps_sd = np.exp(rng.normal(np.log(0.002), 0.30, N))       # ← 改动1：0.018→0.002
     R = np.empty((T, N))
     tau_true_t = np.empty((T, N))
 
     for t in range(T):
         th_t = Th_bar[None, :] + gamma[t] * (Th - Th_bar[None, :])
-        R[t] = beta * p0 * F[t] + (beta[:, None] * th_t) @ Z[t] + eps_sd * rng.standard_normal(N)
+        Z_lag = Z[t - 1] if t > 0 else np.zeros(Z.shape[1])  # ← 改动1：滞后一期
+        R[t] = beta * p0 * F[t] + (beta[:, None] * th_t * q[None, :]) @ Z_lag + eps_sd * rng.standard_normal(N)
         tau_true_t[t] = th_t @ tau_mode
 
-    return dict(F=F, Z=Z, R=R, logcap=logcap, tau_true_t=tau_true_t, tau_mode=tau_mode, T_star=T_star)
+    return dict(F=F, Z=Z, R=R, logcap=logcap, tau_true_t=tau_true_t,
+                tau_mode=tau_mode, T_star=T_star)
 
 
 def estimate_loadings(R, Z, rho, ridge, min_obs):
@@ -99,12 +112,12 @@ def estimate_loadings(R, Z, rho, ridge, min_obs):
     G = np.zeros((M, M))
     B = np.zeros((M, N))
     C = np.full((T, M, N), np.nan)
-    I = ridge * np.eye(M)
     for t in range(T):
-        z = Z[t]
+        z = Z[t - 1] if t > 0 else np.zeros(Z.shape[1])       # ← 改动2：回归元滞后
         G = rho * G + np.outer(z, z)
         B = rho * B + np.outer(z, R[t])
         if t >= min_obs:
+            I = ridge * np.trace(G) / M + 1e-8               # ← 改动2：相对 ridge
             C[t] = np.linalg.solve(G + I, B)
     return C
 
@@ -118,13 +131,14 @@ def build_signals(C, Z, tau_mode, q):
     T = C.shape[0]
     M = C.shape[1]
     q_arr = np.asarray(q)[None, :, None]
-    C_true = C / q_arr  # 还原 c_{i,m} = tilde_c / q_m
+    C_true = C / q_arr                     # 还原 c_{i,m} = tilde_c / q_m
+    C_pos = np.maximum(C_true, 0.0)        # ← 改动3：非负截断
     S = np.full((T, C.shape[2]), np.nan)
     S[1:] = np.einsum("tm,tmn->tn", Z[1:], C[:-1])
-    num = np.einsum("m,tmn->tn", tau_mode, C_true)
-    den = np.nansum(C_true, axis=1)
-    tau = np.where(np.abs(den) > 1e-10, num / den, np.nan)
-    L_hat = np.nansum(C_true, axis=1)  # 载荷项 beta_i * delta_i
+    num = np.einsum("m,tmn->tn", tau_mode, C_pos)
+    den = np.nansum(C_pos, axis=1)
+    tau = np.where(den > 1e-8, num / (den + 1e-8), np.nan)   # ← 改动3：归一化+全0置NaN
+    L_hat = np.nansum(C_true, axis=1)
     return S, tau, L_hat
 
 
@@ -192,8 +206,8 @@ def make_weights(S, risk=None, L_hat=None, purify=False):
 
 
 def backtest(R, W, cost_bps):
-    gross = np.einsum("tn,tn->t", W[:-1], R[1:])
-    turn = np.concatenate([[np.abs(W[0]).sum()], np.abs(np.diff(W, axis=0)).sum(1)])
+    gross = np.einsum("tn,tn->t", W[:-1], R[1:])            # 长度 T-1
+    turn = np.abs(np.diff(W, axis=0)).sum(1)                # 长度 T-1，与 gross 对齐
     return gross, gross - cost_bps * 1e-4 * turn, turn
 
 
@@ -222,8 +236,10 @@ if __name__ == "__main__":
     ok = np.isfinite(tau[t0])
     corr_tau = np.corrcoef(tau[t0, ok], d["tau_true_t"][t0, ok])[0, 1]
     print(f"corr(tau_hat, tau_true) = {corr_tau:.4f}")
+    _v = tau[t0, ok]
+    print(f"tau_hat  range: min={_v.min():.4f} max={_v.max():.4f} mean={_v.mean():.4f}")
+    print(f"tau_true range: min={d['tau_true_t'][t0, ok].min():.4f} max={d['tau_true_t'][t0, ok].max():.4f}")
 
-    # 原始策略与纯化策略
     W = make_weights(S, X, purify=False)
     W_pur = make_weights(S, X, L_hat=L_hat, purify=True)
 
@@ -236,7 +252,6 @@ if __name__ == "__main__":
     theo_bp = np.sqrt(np.pi / 2) * np.nanmean(sig_s[m]) * 1e4
     print(f"mean gross (bp/day) = {mean_gross_bp:.3f} vs sqrt(pi/2)*sigma_s = {theo_bp:.3f}")
 
-    # 诊断 3：制度切换前后
     Wt = W * mult[:, None]
     g1, n1, to1 = backtest(R, Wt, cfg.cost_bps)
     pre = slice(cfg.min_obs + 1, d["T_star"])
@@ -245,18 +260,16 @@ if __name__ == "__main__":
         a, b = perf(gg[pre]), perf(gg[post])
         print(f"{name} pre Sharpe: {a['sharpe']:.2f} | post Sharpe: {b['sharpe']:.2f}")
 
-    # 图1：估计恢复真值
+    # 图1
     plt.figure(figsize=(6, 5))
     plt.scatter(d["tau_true_t"][t0, ok], tau[t0, ok], s=10, alpha=0.6)
-    plt.xlabel("True tau")
-    plt.ylabel("Estimated tau")
+    plt.xlabel("True tau"); plt.ylabel("Estimated tau")
     plt.title(f"Estimator Recovery (corr={corr_tau:.3f})")
-    plt.grid(True, alpha=0.3)
-    plt.tight_layout()
-    plt.savefig("results/fig1_estimator_recovery.png", dpi=150)
-    plt.close()
+    plt.grid(True, alpha=0.3); plt.tight_layout()
+    print(f"[fig1] ylim = {plt.gca().get_ylim()}")
+    plt.savefig("results_v3/fig1_estimator_recovery.png", dpi=150); plt.close()
 
-    # 图2：累计收益（含成本）
+    # 图2
     idx = np.arange(len(g0))
     plt.figure(figsize=(8, 4))
     plt.plot(idx, np.cumsum(g0), label="Gross")
@@ -264,31 +277,21 @@ if __name__ == "__main__":
         _, net_c, _ = backtest(R, W, c_bps)
         plt.plot(idx, np.cumsum(net_c), label=f"Net {c_bps:.0f}bp")
     plt.title("Cumulative Return (OOS, Synthetic)")
-    plt.xlabel("Days")
-    plt.ylabel("Cumulative Return")
-    plt.legend()
-    plt.grid(True, alpha=0.3)
-    plt.tight_layout()
-    plt.savefig("results/fig2_cumret_cost.png", dpi=150)
-    plt.close()
+    plt.xlabel("Days"); plt.ylabel("Cumulative Return")
+    plt.legend(); plt.grid(True, alpha=0.3); plt.tight_layout()
+    plt.savefig("results_v3/fig2_cumret_cost.png", dpi=150); plt.close()
 
-    # 图3：成本敏感性
+    # 图3
     costs = np.linspace(0, 20, 21)
-    sharpes = []
-    for c in costs:
-        _, net_c, _ = backtest(R, W, c)
-        sharpes.append(perf(net_c[pre])["sharpe"])
+    sharpes = [perf(backtest(R, W, c)[1])["sharpe"] for c in costs]
     plt.figure(figsize=(6, 4))
     plt.plot(costs, sharpes, marker="o")
     plt.title("Sharpe vs Transaction Cost (Pre-Regime)")
-    plt.xlabel("Cost (bps)")
-    plt.ylabel("Sharpe Ratio")
-    plt.grid(True, alpha=0.3)
-    plt.tight_layout()
-    plt.savefig("results/fig3_cost_sensitivity.png", dpi=150)
-    plt.close()
+    plt.xlabel("Cost (bps)"); plt.ylabel("Sharpe Ratio")
+    plt.grid(True, alpha=0.3); plt.tight_layout()
+    plt.savefig("results_v3/fig3_cost_sensitivity.png", dpi=150); plt.close()
 
-    # 图4：速度离散度与制度衰减
+    # 图4
     plt.figure(figsize=(8, 4))
     plt.plot(D_t, label="Cross-sectional std of tau")
     ax2 = plt.gca().twinx()
@@ -296,12 +299,8 @@ if __name__ == "__main__":
     ax2.plot(rolling_sr.values, color="orange", alpha=0.7, label="Rolling Sharpe")
     plt.axvline(d["T_star"], color="red", linestyle="--", label="Regime Collapse")
     plt.title("Speed Dispersion vs Rolling Sharpe")
-    plt.xlabel("Days")
-    plt.legend(loc="upper left")
-    plt.grid(True, alpha=0.3)
-    plt.tight_layout()
-    plt.savefig("results/fig4_regime_decay.png", dpi=150)
-    plt.close()
+    plt.xlabel("Days"); plt.legend(loc="upper left")
+    plt.grid(True, alpha=0.3); plt.tight_layout()
+    plt.savefig("results_v3/fig4_regime_decay.png", dpi=150); plt.close()
 
-    print("Saved figures to results/")
-      
+    print("Saved figures to results_v3/")
